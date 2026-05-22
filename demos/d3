@@ -1,0 +1,318 @@
+import pygame
+import threading
+import queue
+import random
+import pyttsx3
+import os
+import json
+import pyaudio
+import math
+from vosk import Model, KaldiRecognizer
+
+# --- CONFIGURATION ---
+SCREEN_WIDTH = 1000
+SCREEN_HEIGHT = 700
+WHITE = (255, 255, 255)
+BLACK = (20, 20, 20)
+GRAY = (100, 100, 100)
+RED = (200, 50, 50)
+GREEN = (50, 200, 50)
+BLUE = (50, 100, 255)
+CYAN = (0, 255, 255)
+YELLOW = (255, 255, 0)
+GOLD = (255, 215, 0)
+
+CMD_QUEUE = queue.Queue()
+
+# --- ASSET LOADING ---
+def load_game_image(filename, fallback_color, size=(50,50)):
+    try:
+        image = pygame.image.load(filename)
+        if filename.endswith(".png"): image = image.convert_alpha()
+        else: image = image.convert()
+        return pygame.transform.scale(image, size)
+    except FileNotFoundError:
+        surf = pygame.Surface(size)
+        surf.fill(fallback_color)
+        return surf
+
+def load_sound(filename):
+    try: return pygame.mixer.Sound(filename)
+    except FileNotFoundError: return None 
+
+# --- PART 1: VOICE RECOGNITION ---
+def listen_for_commands():
+    if not os.path.exists("model"):
+        print("ERROR: 'model' folder not found!")
+        return
+
+    grammar = [
+        "soldier", "archer", "all", "team", 
+        "attack", "fire", "shoot", 
+        "move", "go", "run", "stop", "retreat",
+        "left", "right", "up", "down", "[unk]"
+    ]
+    
+    rec = KaldiRecognizer(Model("model"), 16000, json.dumps(grammar))
+    p = pyaudio.PyAudio()
+    stream = p.open(format=pyaudio.paInt16, channels=1, rate=16000, input=True, frames_per_buffer=4000)
+    stream.start_stream()
+    
+    print("Voice System: ACTIVE")
+    
+    while True:
+        data = stream.read(4000, exception_on_overflow=False)
+        if rec.AcceptWaveform(data):
+            result = json.loads(rec.Result())
+            text = result.get("text", "")
+            if text and text != "[unk]":
+                print(f"Heard: {text}")
+                parse_command(text)
+
+def parse_command(text):
+    cmd = {"type": None, "target": None, "action": None, "direction": None}
+    
+    # 1. Selection
+    if "soldier" in text:
+        cmd["type"] = "select"
+        cmd["target"] = "soldier"
+    elif "archer" in text:
+        cmd["type"] = "select"
+        cmd["target"] = "archer"
+    elif "all" in text or "team" in text:
+        cmd["type"] = "select"
+        cmd["target"] = "all"
+        
+    # 2. Action
+    if any(w in text for w in ["move", "go", "run", "stop", "retreat"]):
+        cmd["type"] = "action"
+        cmd["action"] = "move"
+        if "stop" in text: cmd["direction"] = "stop"
+        if "retreat" in text: cmd["direction"] = "retreat"
+    elif any(w in text for w in ["attack", "fire", "shoot"]):
+        cmd["type"] = "action"
+        cmd["action"] = "attack"
+        
+    # 3. Direction
+    if "left" in text: cmd["direction"] = "left"
+    elif "right" in text: cmd["direction"] = "right"
+    elif "up" in text: cmd["direction"] = "up"
+    elif "down" in text: cmd["direction"] = "down"
+
+    if cmd["type"] or cmd["direction"]:
+        CMD_QUEUE.put(cmd)
+
+def speak(text):
+    def _thread():
+        try:
+            engine = pyttsx3.init()
+            engine.setProperty('rate', 190)
+            engine.say(text)
+            engine.runAndWait()
+        except: pass
+    threading.Thread(target=_thread, daemon=True).start()
+
+# --- PART 2: GAME CLASSES ---
+class Bullet(pygame.sprite.Sprite):
+    def __init__(self, x, y, direction, owner_type):
+        super().__init__()
+        self.image = pygame.Surface((10, 5))
+        color = CYAN if owner_type == "robot" else YELLOW
+        self.image.fill(color)
+        if direction in ["up", "down"]:
+            self.image = pygame.transform.rotate(self.image, 90)
+        self.rect = self.image.get_rect(center=(x, y))
+        self.speed = 15
+        self.direction = direction
+        self.owner_type = owner_type
+
+    def update(self):
+        if self.direction == "left": self.rect.x -= self.speed
+        elif self.direction == "right": self.rect.x += self.speed
+        elif self.direction == "up": self.rect.y -= self.speed
+        elif self.direction == "down": self.rect.y += self.speed
+        if not pygame.display.get_surface().get_rect().colliderect(self.rect):
+            self.kill()
+
+class Unit(pygame.sprite.Sprite):
+    def __init__(self, name, color, x, y, bullet_group, sound):
+        super().__init__()
+        self.name = name
+        self.image = load_game_image(f"{name}.png", color)
+        self.rect = self.image.get_rect(topleft=(x, y))
+        self.bullet_group = bullet_group
+        self.shoot_sound = sound
+        self.last_dir = "right"
+        self.is_selected = False
+
+    def draw_selection(self, screen):
+        if self.is_selected:
+            pygame.draw.rect(screen, WHITE, self.rect.inflate(10, 10), 3)
+
+    def execute(self, action, direction):
+        if direction and direction not in ["stop", "retreat"]:
+            self.last_dir = direction
+
+        if action == "move":
+            if direction == "stop": return
+            if direction == "retreat": direction = "left"
+            
+            if direction:
+                if direction == "left": self.rect.x -= 40
+                elif direction == "right": self.rect.x += 40
+                elif direction == "up": self.rect.y -= 40
+                elif direction == "down": self.rect.y += 40
+                self.rect.clamp_ip(pygame.display.get_surface().get_rect())
+
+        elif action == "attack":
+            if self.shoot_sound: self.shoot_sound.play()
+            b = Bullet(self.rect.centerx, self.rect.centery, self.last_dir, "player")
+            self.bullet_group.add(b)
+
+class RobotAI(pygame.sprite.Sprite):
+    def __init__(self, x, y, bullet_group, enemy_group):
+        super().__init__()
+        self.name = "robot"
+        self.image = load_game_image("robot.png", CYAN)
+        self.rect = self.image.get_rect(topleft=(x, y))
+        self.bullet_group = bullet_group
+        self.enemy_group = enemy_group
+        self.cooldown = 0
+        
+        # --- UPDATE: SLOWER SPEED ---
+        self.speed = 1  # Was 2
+
+    def update(self):
+        nearest_enemy = None
+        min_dist = 9999
+        for enemy in self.enemy_group:
+            dist = math.hypot(enemy.rect.x - self.rect.x, enemy.rect.y - self.rect.y)
+            if dist < min_dist:
+                min_dist = dist
+                nearest_enemy = enemy
+
+        if nearest_enemy:
+            if self.rect.x < nearest_enemy.rect.x: self.rect.x += self.speed
+            if self.rect.x > nearest_enemy.rect.x: self.rect.x -= self.speed
+            if self.rect.y < nearest_enemy.rect.y: self.rect.y += self.speed
+            if self.rect.y > nearest_enemy.rect.y: self.rect.y -= self.speed
+            
+            dx = nearest_enemy.rect.x - self.rect.x
+            dy = nearest_enemy.rect.y - self.rect.y
+            direction = "right"
+            if abs(dx) > abs(dy): direction = "right" if dx > 0 else "left"
+            else: direction = "down" if dy > 0 else "up"
+
+            # --- UPDATE: SLOWER FIRE RATE ---
+            self.cooldown += 1
+            # Shoot every 150 frames (approx 2.5 seconds) instead of 60
+            if self.cooldown > 150:
+                self.cooldown = 0
+                b = Bullet(self.rect.centerx, self.rect.centery, direction, "robot")
+                self.bullet_group.add(b)
+
+class Enemy(pygame.sprite.Sprite):
+    def __init__(self):
+        super().__init__()
+        self.image = load_game_image("enemy.png", BLUE)
+        self.rect = self.image.get_rect()
+        self.respawn()
+
+    def respawn(self):
+        self.rect.x = random.randint(100, SCREEN_WIDTH - 100)
+        self.rect.y = random.randint(100, SCREEN_HEIGHT - 100)
+
+def draw_text(screen, text, font, color, x, y):
+    surf = font.render(text, True, color)
+    screen.blit(surf, (x, y))
+
+# --- PART 3: MAIN LOOP ---
+def main():
+    pygame.init()
+    pygame.mixer.init()
+    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+    pygame.display.set_caption("Voice Commander: Balanced Robot")
+    clock = pygame.time.Clock()
+    font = pygame.font.Font(None, 36)
+    
+    bg_img = load_game_image("map.png", BLACK, (SCREEN_WIDTH, SCREEN_HEIGHT))
+    snd_shoot = load_sound("shoot.mp3")
+
+    bullets_group = pygame.sprite.Group()
+    enemies_group = pygame.sprite.Group()
+    
+    soldier = Unit("soldier", GREEN, 100, 300, bullets_group, snd_shoot)
+    archer = Unit("archer", RED, 100, 400, bullets_group, snd_shoot)
+    robot = RobotAI(100, 500, bullets_group, enemies_group)
+    
+    all_sprites = pygame.sprite.Group(soldier, archer, robot)
+    for _ in range(3): enemies_group.add(Enemy())
+
+    selected_units = [soldier]
+    soldier.is_selected = True
+    
+    score_player = 0
+    score_robot = 0
+    
+    threading.Thread(target=listen_for_commands, daemon=True).start()
+    speak("System Ready")
+
+    running = True
+    while running:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT: running = False
+
+        while not CMD_QUEUE.empty():
+            cmd = CMD_QUEUE.get()
+            
+            if cmd["type"] == "select":
+                soldier.is_selected = False
+                archer.is_selected = False
+                selected_units = []
+                
+                if cmd["target"] == "soldier":
+                    selected_units = [soldier]
+                    soldier.is_selected = True
+                elif cmd["target"] == "archer":
+                    selected_units = [archer]
+                    archer.is_selected = True
+                elif cmd["target"] == "all":
+                    selected_units = [soldier, archer]
+                    soldier.is_selected = True
+                    archer.is_selected = True
+            
+            elif cmd["type"] == "action":
+                for unit in selected_units:
+                    unit.execute(cmd["action"], cmd["direction"])
+
+        all_sprites.update()
+        bullets_group.update()
+        
+        hits = pygame.sprite.groupcollide(enemies_group, bullets_group, True, True)
+        for enemy, bullets_hit in hits.items():
+            e = Enemy()
+            enemies_group.add(e)
+            for b in bullets_hit:
+                if b.owner_type == "robot": score_robot += 1
+                else: score_player += 1
+
+        screen.blit(bg_img, (0, 0))
+        all_sprites.draw(screen)
+        enemies_group.draw(screen)
+        bullets_group.draw(screen)
+        
+        soldier.draw_selection(screen)
+        archer.draw_selection(screen)
+        
+        pygame.draw.rect(screen, (0,0,0,180), (10, 10, 250, 100))
+        draw_text(screen, f"HUMAN SCORE: {score_player}", font, GREEN, 20, 20)
+        draw_text(screen, f"ROBOT SCORE: {score_robot}", font, CYAN, 20, 60)
+        draw_text(screen, "AI", pygame.font.Font(None, 24), WHITE, robot.rect.centerx-10, robot.rect.top-20)
+
+        pygame.display.flip()
+        clock.tick(60)
+
+    pygame.quit()
+
+if __name__ == "__main__":
+    main()

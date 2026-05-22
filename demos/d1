@@ -1,0 +1,355 @@
+import pygame
+import threading
+import queue
+import random
+import pyttsx3
+import os
+import json
+import pyaudio
+from vosk import Model, KaldiRecognizer
+
+# --- CONFIGURATION ---
+SCREEN_WIDTH = 1000
+SCREEN_HEIGHT = 700
+WHITE = (255, 255, 255)
+BLACK = (20, 20, 20)
+GRAY = (100, 100, 100)
+RED = (200, 50, 50)
+GREEN = (50, 200, 50)
+BLUE = (50, 100, 255)
+CYAN = (0, 255, 255)
+YELLOW = (255, 255, 0)
+GOLD = (255, 215, 0)
+
+CMD_QUEUE = queue.Queue()
+HIGHSCORE_FILE = "highscore.txt"
+
+# Game Settings
+WIN_SCORE_PER_LEVEL = 5
+MAX_HEALTH_PLAYER = 100
+MAX_HEALTH_ENEMY = 30
+
+# --- ASSET LOADING ---
+def load_game_image(filename, fallback_color, size=(50,50)):
+    try:
+        image = pygame.image.load(filename)
+        if filename.endswith(".png"): image = image.convert_alpha()
+        else: image = image.convert()
+        return pygame.transform.scale(image, size)
+    except FileNotFoundError:
+        surf = pygame.Surface(size)
+        surf.fill(fallback_color)
+        return surf
+
+def load_sound(filename):
+    try: return pygame.mixer.Sound(filename)
+    except FileNotFoundError: return None 
+
+# --- PART 1: SUPER FAST VOICE RECOGNITION ---
+def listen_for_commands():
+    if not os.path.exists("model"):
+        print("ERROR: 'model' folder not found!")
+        return
+
+    # 1. DEFINE THE VOCABULARY
+    # The AI will ONLY listen for these specific words.
+    # It will ignore everything else, making it instant and accurate.
+    grammar = [
+        "soldier", "archer", "robot", "all", "team", "unit",
+        "attack", "fire", "shoot", "hit", "kill",
+        "move", "go", "run", "walk", "retreat", "stop",
+        "left", "right", "up", "down", 
+        "[unk]" # [unk] means "unknown noise"
+    ]
+    
+    # Convert list to JSON string format for Vosk
+    grammar_str = json.dumps(grammar)
+
+    model = Model("model")
+    # 2. PASS GRAMMAR TO RECOGNIZER
+    rec = KaldiRecognizer(model, 16000, grammar_str)
+    
+    p = pyaudio.PyAudio()
+    stream = p.open(format=pyaudio.paInt16, channels=1, rate=16000, input=True, frames_per_buffer=4000)
+    stream.start_stream()
+    
+    print("Voice System: HIGH ACCURACY MODE ACTIVE")
+    
+    while True:
+        data = stream.read(4000, exception_on_overflow=False)
+        if rec.AcceptWaveform(data):
+            result = json.loads(rec.Result())
+            text = result.get("text", "")
+            
+            # Only process if we heard a valid game word
+            if text and text != "[unk]":
+                print(f"Heard: {text}")
+                parse_smart_command(text)
+
+def parse_smart_command(text):
+    text = text.lower()
+    cmd = {"units": [], "action": None, "direction": None}
+    
+    # 1. Who?
+    if any(w in text for w in ["all", "team", "unit"]):
+        cmd["units"] = ["soldier", "archer", "robot"]
+    else:
+        if "soldier" in text: cmd["units"].append("soldier")
+        if "archer" in text: cmd["units"].append("archer")
+        if "robot" in text: cmd["units"].append("robot")
+    
+    if not cmd["units"]: return 
+
+    # 2. Action?
+    if any(w in text for w in ["attack", "fire", "shoot", "hit", "kill"]):
+        cmd["action"] = "attack"
+    elif any(w in text for w in ["move", "go", "run", "retreat", "stop"]):
+        cmd["action"] = "move"
+        if "stop" in text: cmd["direction"] = "stop"
+        if "retreat" in text: cmd["direction"] = "retreat"
+    
+    # 3. Direction?
+    if "left" in text: cmd["direction"] = "left"
+    elif "right" in text: cmd["direction"] = "right"
+    elif "up" in text: cmd["direction"] = "up"
+    elif "down" in text: cmd["direction"] = "down"
+
+    if cmd["action"]:
+        CMD_QUEUE.put(cmd)
+
+# --- PART 2: VOICE OUTPUT ---
+def speak(text):
+    def _thread():
+        try:
+            engine = pyttsx3.init()
+            engine.setProperty('rate', 190) # Faster speech
+            engine.say(text)
+            engine.runAndWait()
+        except: pass
+    threading.Thread(target=_thread, daemon=True).start()
+
+# --- PART 3: GAME CLASSES ---
+class HealthBar(pygame.sprite.Sprite):
+    def __init__(self, owner, width, height, offset_y=-10):
+        super().__init__()
+        self.owner = owner
+        self.width = width
+        self.height = height
+        self.offset_y = offset_y
+        self.image = pygame.Surface((width, height))
+        self.rect = self.image.get_rect()
+
+    def update(self):
+        self.rect.centerx = self.owner.rect.centerx
+        self.rect.bottom = self.owner.rect.top + self.offset_y
+        ratio = max(0, self.owner.health / self.owner.max_health)
+        self.image.fill(RED)
+        pygame.draw.rect(self.image, GREEN, (0, 0, self.width * ratio, self.height))
+
+class Bullet(pygame.sprite.Sprite):
+    def __init__(self, x, y, direction):
+        super().__init__()
+        self.image = pygame.Surface((10, 5))
+        self.image.fill(YELLOW)
+        if direction in ["up", "down"]:
+            self.image = pygame.transform.rotate(self.image, 90)
+        self.rect = self.image.get_rect(center=(x, y))
+        self.speed = 15
+        self.direction = direction
+
+    def update(self):
+        if self.direction == "left": self.rect.x -= self.speed
+        elif self.direction == "right": self.rect.x += self.speed
+        elif self.direction == "up": self.rect.y -= self.speed
+        elif self.direction == "down": self.rect.y += self.speed
+        if not pygame.display.get_surface().get_rect().colliderect(self.rect):
+            self.kill()
+
+class Unit(pygame.sprite.Sprite):
+    def __init__(self, name, color, x, y, bullet_group, sound):
+        super().__init__()
+        self.name = name
+        self.image_base = load_game_image(f"{name}.png", color)
+        self.image = self.image_base
+        self.rect = self.image.get_rect(topleft=(x, y))
+        self.bullet_group = bullet_group
+        self.shoot_sound = sound
+        self.max_health = MAX_HEALTH_PLAYER
+        self.health = self.max_health
+        self.last_dir = "right"
+        self.ack_timer = 0
+
+    def update(self):
+        if self.ack_timer > 0: self.ack_timer -= 1
+
+    def draw_indicator(self, screen):
+        if self.ack_timer > 0:
+            font = pygame.font.Font(None, 40)
+            text = font.render("!", True, YELLOW)
+            screen.blit(text, (self.rect.centerx, self.rect.top - 30))
+
+    def execute(self, action, direction):
+        self.ack_timer = 30
+        
+        if action == "move":
+            if direction == "stop": return
+            if direction == "retreat": direction = "left"
+            
+            if direction:
+                self.last_dir = direction
+                if direction == "left": self.rect.x -= 40
+                elif direction == "right": self.rect.x += 40
+                elif direction == "up": self.rect.y -= 40
+                elif direction == "down": self.rect.y += 40
+                self.rect.clamp_ip(pygame.display.get_surface().get_rect())
+
+        elif action == "attack":
+            if self.shoot_sound: self.shoot_sound.play()
+            b = Bullet(self.rect.centerx, self.rect.centery, self.last_dir)
+            self.bullet_group.add(b)
+
+class Enemy(pygame.sprite.Sprite):
+    def __init__(self, level):
+        super().__init__()
+        self.image = load_game_image("enemy.png", (100, 100, 255))
+        self.rect = self.image.get_rect()
+        self.max_health = MAX_HEALTH_ENEMY + (level * 10)
+        self.health = self.max_health
+        self.respawn()
+        self.move_timer = 0
+        self.speed_mod = level
+
+    def respawn(self):
+        self.health = self.max_health
+        self.rect.x = random.randint(100, SCREEN_WIDTH - 100)
+        self.rect.y = random.randint(100, SCREEN_HEIGHT - 100)
+
+    def update(self):
+        self.move_timer += 1
+        if self.move_timer > max(10, 60 - self.speed_mod * 5):
+            self.rect.x += random.choice([-20, 20, 0])
+            self.rect.y += random.choice([-20, 20, 0])
+            self.rect.clamp_ip(pygame.display.get_surface().get_rect())
+            self.move_timer = 0
+
+# --- PART 4: UI & MAIN LOOP ---
+class MiniMap:
+    def __init__(self, w, h):
+        self.rect = pygame.Rect(SCREEN_WIDTH - w - 10, 10, w, h)
+        self.scale_x = w / SCREEN_WIDTH
+        self.scale_y = h / SCREEN_HEIGHT
+
+    def draw(self, screen, players, enemies):
+        pygame.draw.rect(screen, BLACK, self.rect)
+        pygame.draw.rect(screen, WHITE, self.rect, 2)
+        for p in players:
+            x = self.rect.x + int(p.rect.x * self.scale_x)
+            y = self.rect.y + int(p.rect.y * self.scale_y)
+            pygame.draw.circle(screen, GREEN, (x, y), 3)
+        for e in enemies:
+            x = self.rect.x + int(e.rect.x * self.scale_x)
+            y = self.rect.y + int(e.rect.y * self.scale_y)
+            pygame.draw.circle(screen, RED, (x, y), 3)
+
+def draw_text(screen, text, font, color, x, y):
+    surf = font.render(text, True, color)
+    screen.blit(surf, (x, y))
+
+def main():
+    pygame.init()
+    pygame.mixer.init()
+    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+    pygame.display.set_caption("Voice Commander: High Accuracy Mode")
+    clock = pygame.time.Clock()
+    
+    font_ui = pygame.font.Font(None, 28)
+    
+    bg_img = load_game_image("map.png", BLACK, (SCREEN_WIDTH, SCREEN_HEIGHT))
+    snd_shoot = load_sound("shoot.mp3")
+    
+    units_group = pygame.sprite.Group()
+    enemies_group = pygame.sprite.Group()
+    bullets_group = pygame.sprite.Group()
+    health_bars = pygame.sprite.Group()
+    
+    soldier = Unit("soldier", GREEN, 100, 300, bullets_group, snd_shoot)
+    archer = Unit("archer", RED, 100, 400, bullets_group, snd_shoot)
+    robot = Unit("robot", CYAN, 100, 500, bullets_group, snd_shoot)
+    
+    unit_map = {"soldier": soldier, "archer": archer, "robot": robot}
+    units_group.add(soldier, archer, robot)
+    
+    for u in units_group: health_bars.add(HealthBar(u, 40, 5))
+    minimap = MiniMap(150, 100)
+
+    level = 1
+    score = 0
+    cmd_history = ["System Ready"]
+    game_state = "PLAYING"
+
+    for _ in range(3):
+        e = Enemy(level)
+        enemies_group.add(e)
+        health_bars.add(HealthBar(e, 40, 5))
+
+    threading.Thread(target=listen_for_commands, daemon=True).start()
+    speak("System Online")
+
+    running = True
+    while running:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT: running = False
+
+        if game_state == "PLAYING":
+            while not CMD_QUEUE.empty():
+                cmd = CMD_QUEUE.get()
+                log_text = f"{', '.join(cmd['units'])} -> {cmd['action']} {cmd['direction'] or ''}"
+                cmd_history.append(log_text)
+                if len(cmd_history) > 5: cmd_history.pop(0)
+
+                for u_name in cmd["units"]:
+                    if u_name in unit_map:
+                        unit_map[u_name].execute(cmd["action"], cmd["direction"])
+
+            units_group.update()
+            enemies_group.update()
+            bullets_group.update()
+            health_bars.update()
+
+            hits = pygame.sprite.groupcollide(enemies_group, bullets_group, False, True)
+            for enemy, bullets in hits.items():
+                enemy.health -= 10
+                if enemy.health <= 0:
+                    enemy.kill()
+                    enemy.respawn() 
+                    score += 1
+
+            if score >= level * WIN_SCORE_PER_LEVEL:
+                level += 1
+                speak(f"Level {level}")
+                e = Enemy(level)
+                enemies_group.add(e)
+                health_bars.add(HealthBar(e, 40, 5))
+
+        screen.blit(bg_img, (0, 0))
+        units_group.draw(screen)
+        enemies_group.draw(screen)
+        bullets_group.draw(screen)
+        health_bars.draw(screen)
+        for u in units_group: u.draw_indicator(screen)
+
+        pygame.draw.rect(screen, (0, 0, 0, 150), (0, 0, 250, 160))
+        draw_text(screen, f"LEVEL: {level}", font_ui, WHITE, 10, 10)
+        draw_text(screen, f"SCORE: {score}", font_ui, WHITE, 10, 40)
+        draw_text(screen, "COMMAND LOG:", font_ui, GOLD, 10, 80)
+        for i, line in enumerate(cmd_history):
+            draw_text(screen, line, pygame.font.Font(None, 20), GRAY, 10, 105 + (i*20))
+
+        minimap.draw(screen, units_group, enemies_group)
+        pygame.display.flip()
+        clock.tick(60)
+
+    pygame.quit()
+
+if __name__ == "__main__":
+    main()
